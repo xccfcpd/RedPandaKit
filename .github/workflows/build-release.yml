@@ -43,17 +43,9 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
   # ---------- Qt6 编译线固定版本（改动这里即可整体升级） ----------
-  QT6_VERSION: '6.8.5'
-  QT6_ARCHIVE: 'Qt_6.8.5-static-Release_mingw1440_64_UCRT.7z'
-  QT6_URL: 'https://github.com/xccfcpd/qt68lts-static/releases/download/Qt_6.8.5-static-Release_mingw1440_64_UCRT/Qt_6.8.5-static-Release_mingw1440_64_UCRT.7z'
-  QT6_SHA256: '39f24f4038108b5b37e243c87883e9dad813b1d8a1c66b28923bd91e6b17533b'
-  QT6_DIRNAME: 'mingw1440_64_UCRT'
-
-  MINGW_VERSION: '14.4.0-r1.1'
-  MINGW_ARCHIVE: 'mingw64-ucrt-14.4.0-r1.1.7z'
-  MINGW_URL: 'https://github.com/xccfcpd/mingw-lite/releases/download/14.4-v1.1/mingw64-ucrt-14.4.0-r1.1.7z'
-  MINGW_SHA256: '057e2248c5758a58d3699e8d3e516c21447500c8931693cbb7f6a481b6f0ed17'
-  MINGW_DIRNAME: 'mingw64-ucrt-14'
+  # 已改为在 build-qt6 job 内动态解析最新版本，不再在此硬编码
+  # QT6_VERSION / QT6_ARCHIVE / QT6_URL / QT6_SHA256 / QT6_DIRNAME
+  # MINGW_VERSION / MINGW_ARCHIVE / MINGW_URL / MINGW_SHA256 / MINGW_DIRNAME
 
   # ---------- Qt5 编译线（本仓库内置工具链） ----------
   KIT_SHA256: 'f50f0da6bf7911e20773fc164ec9f29455b9cf5913d794876acb7c5d78250d88'
@@ -395,6 +387,123 @@ jobs:
     # 注意：runner 上下文在 job 级 env 里不可用，所以各步骤自己用
     # $env:RUNNER_TEMP 拼路径，不能写成 job 级 env。
     steps:
+      # ==========================================
+      # 0. 动态解析最新 Qt6 静态包与 MinGW
+      #    不再硬编码版本；结果写入 GITHUB_ENV / GITHUB_OUTPUT
+      # ==========================================
+      - name: Resolve Qt6 toolchain versions
+        id: resolve-qt6
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{
+            'User-Agent'    = 'github-actions'
+            'Authorization' = "Bearer $env:GH_TOKEN"
+          }
+
+          # ---------- 1. 解析最新 Qt 6.8 静态包 ----------
+          $qtReleases = Invoke-RestMethod -Uri 'https://api.github.com/repos/xccfcpd/qt68lts-static/releases?per_page=100' -Headers $headers
+          $qtRelease = $qtReleases | Where-Object { $_.tag_name -like 'Qt_6.8*' } |
+            Sort-Object { [datetime]$_.published_at } -Descending | Select-Object -First 1
+          if (-not $qtRelease) {
+            throw "qt68lts-static 中未找到 Qt_6.8* 的 Release"
+          }
+
+          $qtAsset = $qtRelease.assets | Where-Object { $_.name -like 'Qt_*-static-Release_*.7z' } | Select-Object -First 1
+          if (-not $qtAsset) {
+            throw "Release $($qtRelease.tag_name) 中未找到 Qt_*-static-Release_*.7z 资产"
+          }
+
+          if ($qtAsset.name -match '^Qt_([\d.]+)-static-Release_(.+)\.7z$') {
+            $qtVersion = $Matches[1]
+            $qtDirName = $Matches[2]
+          } else {
+            throw "无法从资产名解析 Qt 版本与目录名: $($qtAsset.name)"
+          }
+
+          $qtSha = ''
+          if ($qtAsset.PSObject.Properties.Name -contains 'digest' -and $qtAsset.digest) {
+            if ("$($qtAsset.digest)" -match '^sha256:([0-9a-fA-F]{64})$') {
+              $qtSha = $Matches[1].ToLower()
+            }
+          }
+          if (-not $qtSha) {
+            $shaAsset = $qtRelease.assets | Where-Object { $_.name -eq "$($qtAsset.name).sha256" } | Select-Object -First 1
+            if ($shaAsset) {
+              $shaContent = (Invoke-WebRequest -Uri $shaAsset.browser_download_url -Headers $headers).Content
+              $qtSha = ($shaContent.Trim() -split '\s+')[0].ToLower()
+            }
+          }
+          if (-not $qtSha) {
+            throw "无法获取 Qt 静态包的 SHA256（既无 digest 也无 .sha256 资产）"
+          }
+
+          Write-Host "Qt release tag: $($qtRelease.tag_name)"
+          Write-Host "Qt asset: $($qtAsset.name)"
+          Write-Host "QT6_VERSION: $qtVersion"
+          Write-Host "QT6_DIRNAME: $qtDirName"
+          Write-Host "QT6_SHA256: $qtSha"
+
+          # ---------- 2. 解析最新 MinGW ----------
+          $mingwReleases = Invoke-RestMethod -Uri 'https://api.github.com/repos/xccfcpd/mingw-lite/releases?per_page=100' -Headers $headers
+          $mingwRelease = $mingwReleases | Sort-Object { [datetime]$_.published_at } -Descending | Select-Object -First 1
+          if (-not $mingwRelease) {
+            throw "mingw-lite 中未找到任何 Release"
+          }
+
+          $mingwAsset = $mingwRelease.assets | Where-Object { $_.name -like 'mingw64-ucrt-*.7z' } | Select-Object -First 1
+          if (-not $mingwAsset) {
+            throw "Release $($mingwRelease.tag_name) 中未找到 mingw64-ucrt-*.7z 资产"
+          }
+
+          if ($mingwAsset.name -match '^mingw64-ucrt-(.+)\.7z$') {
+            $mingwVersion = $Matches[1]
+          } else {
+            throw "无法从资产名解析 MinGW 版本: $($mingwAsset.name)"
+          }
+          # MINGW_DIRNAME 将在 Extract toolchains 中通过递归探测 g++.exe 动态确定，
+          # 这里先置空，不再硬编码 mingw64-ucrt-14
+
+          $mingwSha = ''
+          if ($mingwAsset.PSObject.Properties.Name -contains 'digest' -and $mingwAsset.digest) {
+            if ("$($mingwAsset.digest)" -match '^sha256:([0-9a-fA-F]{64})$') {
+              $mingwSha = $Matches[1].ToLower()
+            }
+          }
+          if (-not $mingwSha) {
+            $shaAsset = $mingwRelease.assets | Where-Object { $_.name -eq "$($mingwAsset.name).sha256" } | Select-Object -First 1
+            if ($shaAsset) {
+              $shaContent = (Invoke-WebRequest -Uri $shaAsset.browser_download_url -Headers $headers).Content
+              $mingwSha = ($shaContent.Trim() -split '\s+')[0].ToLower()
+            }
+          }
+          if (-not $mingwSha) {
+            throw "无法获取 MinGW 包的 SHA256（既无 digest 也无 .sha256 资产）"
+          }
+
+          Write-Host "MinGW release tag: $($mingwRelease.tag_name)"
+          Write-Host "MinGW asset: $($mingwAsset.name)"
+          Write-Host "MINGW_VERSION: $mingwVersion"
+          Write-Host "MINGW_SHA256: $mingwSha"
+
+          # ---------- 3. 写入 GITHUB_ENV 与 GITHUB_OUTPUT ----------
+          "QT6_VERSION=$qtVersion"           | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "QT6_ARCHIVE=$($qtAsset.name)"     | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "QT6_URL=$($qtAsset.browser_download_url)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "QT6_SHA256=$qtSha"                | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "QT6_DIRNAME=$qtDirName"           | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          "MINGW_VERSION=$mingwVersion"          | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MINGW_ARCHIVE=$($mingwAsset.name)"    | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MINGW_URL=$($mingwAsset.browser_download_url)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MINGW_SHA256=$mingwSha"               | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          "qt6_version=$qtVersion"       | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "mingw_version=$mingwVersion"  | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "qt6_archive=$($qtAsset.name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "mingw_archive=$($mingwAsset.name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Compute safe branch name
         shell: pwsh
         run: |
@@ -420,9 +529,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ${{ runner.temp }}\rpkit\${{ env.MINGW_ARCHIVE }}
-            ${{ runner.temp }}\rpkit\${{ env.QT6_ARCHIVE }}
-          key: rpkit-qt6-${{ env.QT6_VERSION }}-mingw${{ env.MINGW_VERSION }}
+            ${{ runner.temp }}\rpkit\${{ steps.resolve-qt6.outputs.mingw_archive }}
+            ${{ runner.temp }}\rpkit\${{ steps.resolve-qt6.outputs.qt6_archive }}
+          key: rpkit-qt6-${{ steps.resolve-qt6.outputs.qt6_version }}-mingw${{ steps.resolve-qt6.outputs.mingw_version }}
 
       - name: Download toolchain archives
         if: steps.archive-cache.outputs.cache-hit != 'true'
@@ -432,8 +541,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $root | Out-Null
 
           $downloads = @(
-            @{ Url = "${{ env.MINGW_URL }}"; File = "$root\${{ env.MINGW_ARCHIVE }}" },
-            @{ Url = "${{ env.QT6_URL }}";   File = "$root\${{ env.QT6_ARCHIVE }}" }
+            @{ Url = "$env:MINGW_URL"; File = "$root\$env:MINGW_ARCHIVE" },
+            @{ Url = "$env:QT6_URL";   File = "$root\$env:QT6_ARCHIVE" }
           )
 
           # 并行下载，两个包互不依赖
@@ -463,8 +572,8 @@ jobs:
         run: |
           $root = "$env:RUNNER_TEMP\rpkit"
           $expected = @{
-            "${{ env.MINGW_ARCHIVE }}" = "${{ env.MINGW_SHA256 }}"
-            "${{ env.QT6_ARCHIVE }}"   = "${{ env.QT6_SHA256 }}"
+            "$env:MINGW_ARCHIVE" = "$env:MINGW_SHA256"
+            "$env:QT6_ARCHIVE"   = "$env:QT6_SHA256"
           }
 
           foreach ($name in $expected.Keys) {
@@ -485,24 +594,45 @@ jobs:
 
       # ==========================================
       # 4. 解压工具链（-mmt=on 多线程，LZMA2 大包解压快一截）
+      #    解压 MinGW 后遍历所有 mingw64-ucrt-* 候选目录，
+      #    找到真正包含 g++.exe 的那个作为 MINGW_DIRNAME，
+      #    避免误选 Qt 静态包顶层目录（同样以 mingw64-ucrt-* 开头）。
       # ==========================================
       - name: Extract toolchains
         shell: pwsh
         run: |
           $root = "$env:RUNNER_TEMP\rpkit"
 
-          & "C:\Program Files\7-Zip\7z.exe" x "$root\${{ env.MINGW_ARCHIVE }}" -o"$root" -y -mmt=on
+          & "C:\Program Files\7-Zip\7z.exe" x "$root\$env:MINGW_ARCHIVE" -o"$root" -y -mmt=on
           if ($LASTEXITCODE -ne 0) { Write-Error "failed to extract MinGW"; exit 1 }
 
-          & "C:\Program Files\7-Zip\7z.exe" x "$root\${{ env.QT6_ARCHIVE }}" -o"$root" -y -mmt=on
+          & "C:\Program Files\7-Zip\7z.exe" x "$root\$env:QT6_ARCHIVE" -o"$root" -y -mmt=on
           if ($LASTEXITCODE -ne 0) { Write-Error "failed to extract Qt"; exit 1 }
 
-          if (!(Test-Path "$root\${{ env.MINGW_DIRNAME }}\bin\g++.exe")) {
-            Write-Error "g++.exe not found in $root\${{ env.MINGW_DIRNAME }}"
+          # 动态探测 MinGW 解压后的顶层目录：
+          # Qt 静态包顶层也是 mingw64-ucrt-*（如 mingw64-ucrt-14.4.0-r1.1），
+          # 所以不能只取第一个匹配项，必须找真正包含 g++.exe 的目录。
+          $mingwDir = $null
+          $candidates = Get-ChildItem -Path $root -Directory |
+            Where-Object { $_.Name -like 'mingw64-ucrt-*' }
+          foreach ($d in $candidates) {
+            $gpp = Get-ChildItem -Path $d.FullName -Filter 'g++.exe' -Recurse -File | Select-Object -First 1
+            if ($gpp) {
+              $mingwDir = $d
+              break
+            }
+          }
+          if (-not $mingwDir) {
+            Write-Error "未找到包含 g++.exe 的 mingw64-ucrt-* 解压目录"
             exit 1
           }
-          if (!(Test-Path "$root\${{ env.QT6_DIRNAME }}\lib\cmake\Qt6\Qt6Config.cmake")) {
-            Write-Error "Qt6Config.cmake not found in $root\${{ env.QT6_DIRNAME }}"
+
+          $mingwDirName = $mingwDir.Name
+          Write-Host "Detected MINGW_DIRNAME: $mingwDirName"
+          "MINGW_DIRNAME=$mingwDirName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          if (!(Test-Path "$root\$env:QT6_DIRNAME\lib\cmake\Qt6\Qt6Config.cmake")) {
+            Write-Error "Qt6Config.cmake not found in $root\$env:QT6_DIRNAME"
             exit 1
           }
 
@@ -513,8 +643,8 @@ jobs:
         shell: pwsh
         run: |
           $root = "$env:RUNNER_TEMP\rpkit"
-          $mingw = "$root\${{ env.MINGW_DIRNAME }}"
-          $qt = "$root\${{ env.QT6_DIRNAME }}"
+          $mingw = "$root\$env:MINGW_DIRNAME"
+          $qt = "$root\$env:QT6_DIRNAME"
 
           echo "$mingw\bin" >> $env:GITHUB_PATH
           echo "MINGW_ROOT=$mingw" >> $env:GITHUB_ENV
